@@ -1,0 +1,45 @@
+apiVersion: tekton.dev/v1
+kind: PipelineRun
+metadata:
+  generateName: llamastack-benchmark-
+  namespace: avis-project
+spec:
+  pipelineRef:
+    name: llamastack-benchmark
+  taskRunTemplate:
+    serviceAccountName: tekton-deployer
+  workspaces:
+    - name: results
+      persistentVolumeClaim:
+        claimName: benchmark-results
+  params:
+    - name: NAMESPACE
+      value: "avis-project"
+    - name: DISTRIBUTION_NAME
+      value: "llamastack-benchmark"
+    - name: SKIP_VLLM_DEPLOY
+      value: "true"
+    - name: SKIP_MCP_DEPLOY
+      value: "true"
+    - name: USERS
+      value: "3"
+    - name: SPAWN_RATE
+      value: "1"
+    - name: RUN_TIME_SECONDS
+      value: "30"
+    - name: MODEL
+      value: "vllm-inference/llama-32-3b-instruct"
+    - name: PROMPT
+      value: "What is Kubernetes?"
+    - name: LOAD_SHAPE
+      value: "steady"
+    - name: HPA_POST_TEST_SECONDS
+      value: "15"
+    - name: ENABLE_MLFLOW
+      value: "true"
+    - name: MLFLOW_EXPERIMENT
+      value: "avis-expiriments"
+    - name: MLFLOW_RUN_NAME_PREFIX
+      value: "new-implementation-tekton-tasks-02"
+    - name: SKIP_CLEANUP
+      value: "true"

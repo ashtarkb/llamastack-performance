@@ -1,0 +1,284 @@
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: llamastack-benchmark
+  namespace: avis-project
+spec:
+  description: |
+    End-to-end LlamaStack benchmark pipeline.
+    Deploys vLLM, MCP server, PostgreSQL, and LlamaStack, runs Locust tests,
+    optionally logs results to MLflow, then cleans up.
+    Test results are passed between run-locust and log-mlflow via a shared workspace (PVC).
+  params:
+    # Namespace (must already exist)
+    - name: NAMESPACE
+      description: Namespace for deployment (must already exist)
+      type: string
+      default: "avis-project"
+    - name: DISTRIBUTION_NAME
+      description: LlamaStackDistribution name
+      type: string
+      default: "llamastack-benchmark"
+
+    # vLLM params
+    - name: MODEL_NAME
+      description: vLLM model/InferenceService name
+      type: string
+      default: "llama-32-3b-instruct"
+    - name: SKIP_VLLM_DEPLOY
+      description: Skip vLLM deployment (assumes already running)
+      type: string
+      default: "false"
+    # MCP server params
+    - name: MCP_SERVER_NAME
+      description: MCP server deployment name
+      type: string
+      default: "sdg-docs-mcp-server"
+    - name: SKIP_MCP_DEPLOY
+      description: Skip MCP server deployment
+      type: string
+      default: "false"
+
+    # Test params
+    - name: USERS
+      description: Number of concurrent users
+      type: string
+      default: "10"
+    - name: SPAWN_RATE
+      description: Users per second
+      type: string
+      default: "1"
+    - name: RUN_TIME_SECONDS
+      description: Test duration
+      type: string
+      default: "60"
+    - name: MODEL
+      description: Model name (provider/model format)
+      type: string
+      default: "vllm-inference/llama-32-3b-instruct"
+    - name: PROMPT
+      description: Test prompt
+      type: string
+      default: "What is Kubernetes?"
+    - name: LOAD_SHAPE
+      description: "Load shape: steady | spike | realistic | custom"
+      type: string
+      default: "steady"
+    - name: CUSTOM_STAGES
+      description: JSON array of stages for custom load shape
+      type: string
+      default: "[]"
+    - name: EXTRA_ENV
+      description: "Additional env vars for shapes (KEY=VALUE per line)"
+      type: string
+      default: ""
+    - name: HPA_POST_TEST_SECONDS
+      description: Seconds to scrape HPA metrics after test ends
+      type: string
+      default: "30"
+
+    # MLflow params
+    - name: ENABLE_MLFLOW
+      description: Enable MLflow logging (true/false)
+      type: string
+      default: "false"
+    - name: MLFLOW_EXPERIMENT
+      description: MLflow experiment name
+      type: string
+      default: "llamastack-benchmarks"
+    - name: MLFLOW_RUN_NAME_PREFIX
+      description: Prefix for MLflow run name
+      type: string
+      default: "tekton"
+
+    # Tracing params
+    - name: TEMPO_ENDPOINT
+      description: Tempo HTTP API endpoint for trace queries
+      type: string
+      default: "http://tempo-tracing.openshift-tempo-operator.svc.cluster.local:3200"
+    - name: OTEL_SERVICE_NAME
+      description: Service name to filter traces in Tempo
+      type: string
+      default: "llamastack"
+
+    # Control params
+    - name: SKIP_CLEANUP
+      description: Skip cleanup for debugging
+      type: string
+      default: "false"
+    - name: CLEANUP_VLLM
+      description: Also cleanup vLLM after test
+      type: string
+      default: "false"
+    - name: CLEANUP_MCP
+      description: Also cleanup MCP server after test
+      type: string
+      default: "false"
+    - name: DELETE_NAMESPACE
+      description: Delete entire namespace after test
+      type: string
+      default: "false"
+
+  workspaces:
+    - name: results
+      description: Shared storage for test results between run-locust and log-mlflow
+
+  tasks:
+    # Stage 1: Deploy vLLM (can run in parallel with MCP and PostgreSQL)
+    - name: deploy-vllm
+      taskRef:
+        name: deploy-vllm
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: MODEL_NAME
+          value: $(params.MODEL_NAME)
+        - name: SKIP_DEPLOY
+          value: $(params.SKIP_VLLM_DEPLOY)
+
+    # Stage 1: Deploy MCP server (parallel with vLLM and PostgreSQL)
+    - name: deploy-mcp-server
+      taskRef:
+        name: deploy-mcp-server
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: MCP_SERVER_NAME
+          value: $(params.MCP_SERVER_NAME)
+        - name: SKIP_DEPLOY
+          value: $(params.SKIP_MCP_DEPLOY)
+
+    # Stage 1: Deploy PostgreSQL (parallel with vLLM and MCP)
+    - name: deploy-postgres
+      taskRef:
+        name: deploy-postgres
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+
+    # Stage 1: Deploy OTel Collector (parallel with vLLM, MCP, PostgreSQL)
+    - name: deploy-tracing
+      taskRef:
+        name: deploy-tracing
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+
+    # Stage 2: Deploy LlamaStack (after all dependencies)
+    - name: deploy-llamastack
+      taskRef:
+        name: deploy-llamastack
+      runAfter:
+        - deploy-vllm
+        - deploy-mcp-server
+        - deploy-postgres
+        - deploy-tracing
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: DISTRIBUTION_NAME
+          value: $(params.DISTRIBUTION_NAME)
+        - name: VLLM_NAMESPACE
+          value: $(params.NAMESPACE)
+
+    # Stage 3: Run Locust test (after LlamaStack)
+    - name: run-locust
+      taskRef:
+        name: run-locust
+      runAfter:
+        - deploy-llamastack
+      workspaces:
+        - name: results
+          workspace: results
+      params:
+        - name: HOST
+          value: "http://$(params.DISTRIBUTION_NAME)-service.$(params.NAMESPACE).svc.cluster.local:8321"
+        - name: USERS
+          value: $(params.USERS)
+        - name: SPAWN_RATE
+          value: $(params.SPAWN_RATE)
+        - name: RUN_TIME_SECONDS
+          value: $(params.RUN_TIME_SECONDS)
+        - name: MCP_SERVER
+          value: "http://$(params.MCP_SERVER_NAME).$(params.NAMESPACE).svc.cluster.local:8000/sse"
+        - name: MODEL
+          value: $(params.MODEL)
+        - name: PROMPT
+          value: $(params.PROMPT)
+        - name: LOAD_SHAPE
+          value: $(params.LOAD_SHAPE)
+        - name: CUSTOM_STAGES
+          value: $(params.CUSTOM_STAGES)
+        - name: EXTRA_ENV
+          value: $(params.EXTRA_ENV)
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: DISTRIBUTION_NAME
+          value: $(params.DISTRIBUTION_NAME)
+        - name: HPA_POST_TEST_SECONDS
+          value: $(params.HPA_POST_TEST_SECONDS)
+
+    # Stage 4: Log to MLflow (conditional, after Locust)
+    - name: log-mlflow
+      taskRef:
+        name: log-mlflow
+      runAfter:
+        - run-locust
+      when:
+        - input: $(params.ENABLE_MLFLOW)
+          operator: in
+          values: ["true"]
+      workspaces:
+        - name: results
+          workspace: results
+      params:
+        - name: MLFLOW_EXPERIMENT
+          value: $(params.MLFLOW_EXPERIMENT)
+        - name: MLFLOW_RUN_NAME_PREFIX
+          value: $(params.MLFLOW_RUN_NAME_PREFIX)
+        - name: TEMPO_ENDPOINT
+          value: $(params.TEMPO_ENDPOINT)
+        - name: OTEL_SERVICE_NAME
+          value: $(params.OTEL_SERVICE_NAME)
+        - name: USERS
+          value: $(params.USERS)
+        - name: SPAWN_RATE
+          value: $(params.SPAWN_RATE)
+        - name: RUN_TIME_SECONDS
+          value: $(params.RUN_TIME_SECONDS)
+        - name: MODEL
+          value: $(params.MODEL)
+        - name: MCP_SERVER
+          value: "http://$(params.MCP_SERVER_NAME).$(params.NAMESPACE).svc.cluster.local:8000/sse"
+        - name: PROMPT
+          value: $(params.PROMPT)
+        - name: LOAD_SHAPE
+          value: $(params.LOAD_SHAPE)
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: DISTRIBUTION_NAME
+          value: $(params.DISTRIBUTION_NAME)
+
+    # Stage 5: Cleanup (after test + logging)
+    - name: cleanup
+      taskRef:
+        name: cleanup
+      runAfter:
+        - log-mlflow
+      params:
+        - name: NAMESPACE
+          value: $(params.NAMESPACE)
+        - name: DISTRIBUTION_NAME
+          value: $(params.DISTRIBUTION_NAME)
+        - name: MODEL_NAME
+          value: $(params.MODEL_NAME)
+        - name: MCP_SERVER_NAME
+          value: $(params.MCP_SERVER_NAME)
+        - name: SKIP_CLEANUP
+          value: $(params.SKIP_CLEANUP)
+        - name: CLEANUP_VLLM
+          value: $(params.CLEANUP_VLLM)
+        - name: CLEANUP_MCP
+          value: $(params.CLEANUP_MCP)
+        - name: DELETE_NAMESPACE
+          value: $(params.DELETE_NAMESPACE)
